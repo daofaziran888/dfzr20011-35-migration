@@ -95,6 +95,7 @@ desktop.ini
 # temp files
 backend/get-pip.py
 backend/runtime/*.sqlite3
+frontend/scripts/.e2e-tmp/
 
 # BEGIN LOCAL BUILD EXCLUSIONS
 **/.git/**

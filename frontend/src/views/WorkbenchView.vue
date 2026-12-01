@@ -7,8 +7,16 @@
       </div>
       <div class="page-actions">
         <span v-if="!onlineStatus" class="offline-badge" data-testid="offline-indicator">离线模式</span>
-        <button v-if="!onlineStatus && hasOfflineQueue" class="btn" data-testid="sync-now" type="button" @click="triggerSync">
-          同步离线数据({{ offlineQueueCount }})
+        <button
+          v-if="pendingCount > 0"
+          class="btn"
+          data-testid="sync-now"
+          type="button"
+          :disabled="!onlineStatus"
+          :title="onlineStatus ? '回传离线暂存数据' : '恢复网络后可回传'"
+          @click="triggerSync"
+        >
+          同步离线数据({{ pendingCount }})
         </button>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
@@ -18,6 +26,14 @@
         </button>
       </div>
     </header>
+
+    <div v-if="meta.key === 'patrol_route' && routeSession" class="route-session-panel" data-testid="route-session-panel">
+      <span>
+        正在巡：{{ routeSession.routeName || `#${routeSession.routeId}` }}
+        （接续证明 {{ routeSession.proofId }}）。断网可继续登记界桩，复网后凭证明核认回传。
+      </span>
+      <button class="btn ghost" type="button" data-testid="close-session" @click="endRouteSession">结束在途路线</button>
+    </div>
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -55,6 +71,15 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
+              v-if="meta.key === 'patrol_route'"
+              class="link"
+              type="button"
+              :data-testid="`session-${row.id}`"
+              @click="beginRouteSession(row)"
+            >
+              接续巡护
+            </button>
+            <button
               v-for="action in meta.actions"
               :key="action"
               class="link"
@@ -74,9 +99,37 @@
       </tbody>
     </table></div>
 
+    <div v-if="moduleOfflineEntries.length" class="offline-panel" data-testid="offline-panel">
+      <h3>本机离线登记（{{ meta.name }}）</h3>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>登记内容</th>
+            <th>登记时间</th>
+            <th>办理状态</th>
+            <th>签收回执</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="entry in moduleOfflineEntries" :key="entry.id" :data-testid="`offline-${entry.id}`">
+            <td>{{ summarize(entry) }}</td>
+            <td>{{ entry.createdAt.slice(0, 19).replace('T', ' ') }}</td>
+            <td>
+              <span v-if="entry.status === 'synced'" class="receipt-done">已回传</span>
+              <span v-else class="receipt-pending">待回传</span>
+            </td>
+            <td>{{ entry.receiptNo || '—' }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
+        <p v-if="routeSession && attachesToRoute" class="proof-note" data-testid="proof-note">
+          将挂到在途路线「{{ routeSession.routeName || `#${routeSession.routeId}` }}」，凭接续证明 {{ routeSession.proofId }} 核认。
+        </p>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
@@ -108,7 +161,22 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
-import { enqueueOffline, isOnline, getOfflineQueue, syncOfflineQueue } from '@/utils/offline-queue'
+import {
+  enqueueOffline,
+  isOnline,
+  getOfflineQueue,
+  getPendingCount,
+  syncOfflineQueue,
+  type OfflineEntry,
+} from '@/utils/offline-queue'
+import {
+  closeRouteSession,
+  getRouteSession,
+  openRouteSession,
+  refreshRouteSession,
+  type RouteSession,
+} from '@/utils/route-session'
+import { retireLegacyCaches } from '@/utils/sw-updater'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -121,8 +189,18 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const onlineStatus = ref(isOnline())
-const offlineQueueCount = ref(0)
-const hasOfflineQueue = computed(() => offlineQueueCount.value > 0)
+const offlineEntries = ref<OfflineEntry[]>([])
+const routeSession = ref<RouteSession | null>(getRouteSession())
+
+// 在途路线会话下，这些模块的离线登记携带路线与接续证明
+const ROUTE_LINKED_MODULES = ['marker', 'water_sample', 'species']
+const attachesToRoute = computed(() => ROUTE_LINKED_MODULES.includes(meta.key))
+
+const pendingCount = computed(() => offlineEntries.value.filter((e) => e.status !== 'synced').length)
+const moduleOfflineEntries = computed(() =>
+  offlineEntries.value.filter((e) => e.module === meta.key),
+)
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -137,6 +215,18 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+function refreshOfflineState() {
+  offlineEntries.value = getOfflineQueue()
+  routeSession.value = getRouteSession()
+}
+
+function summarize(entry: OfflineEntry): string {
+  const firstField = meta.fields[0]
+  const main = entry.values[firstField] || Object.values(entry.values)[0] || entry.id
+  const regNo = entry.values['登记编号']
+  return regNo && regNo !== main ? `${main}（${regNo}）` : String(main)
+}
 
 function resetFilters() {
   filters.value = {}
@@ -162,15 +252,20 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    // 离线模式：暂存到本地队列
+    // 离线模式：暂存到本地队列；在途路线的模块携带路线与接续证明
     if (!onlineStatus.value) {
+      const session = attachesToRoute.value ? routeSession.value : null
       enqueueOffline({
         module: meta.key,
+        routeId: session?.routeId,
+        proofId: session?.proofId,
         values: { ...createValues.value },
       })
       showCreate.value = false
-      offlineQueueCount.value = getOfflineQueue().length
-      errorMessage.value = '已暂存至离线队列，恢复网络后自动同步'
+      refreshOfflineState()
+      errorMessage.value = session
+        ? `已暂存至离线队列（在途路线证明 ${session.proofId}），恢复网络后自动同步`
+        : '已暂存至离线队列，恢复网络后自动同步'
       creating.value = false
       return
     }
@@ -196,6 +291,24 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
+async function beginRouteSession(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const session = await openRouteSession(Number(row.id), String(row['路线名称'] || ''))
+    routeSession.value = session
+    errorMessage.value = `已在巡「${session.routeName || session.routeId}」，接续证明 ${session.proofId}`
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '接续证明申领失败'
+  }
+}
+
+function endRouteSession() {
+  closeRouteSession()
+  routeSession.value = null
+  // 在途路线结束且队列已清空时，可以清理旧版缓存
+  if (getPendingCount() === 0) retireLegacyCaches()
+}
+
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
@@ -214,13 +327,17 @@ async function triggerSync() {
   errorMessage.value = ''
   try {
     const result = await syncOfflineQueue()
-    offlineQueueCount.value = getOfflineQueue().length
+    refreshOfflineState()
     if (result.synced > 0) {
       await reload()
     }
     if (result.failed > 0) {
       errorMessage.value = `同步完成：成功${result.synced}条，失败${result.failed}条`
+    } else if (result.synced > 0) {
+      errorMessage.value = `已回传 ${result.synced} 条，签收回执可在下方离线登记中核对`
     }
+    // 队列清空且没有在途路线时，通知 SW 清理旧版缓存
+    if (getPendingCount() === 0 && !getRouteSession()) retireLegacyCaches()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '同步失败'
   }
@@ -230,11 +347,17 @@ let checkInterval: ReturnType<typeof setInterval> | null = null
 
 onMounted(() => {
   reload()
-  offlineQueueCount.value = getOfflineQueue().length
+  refreshOfflineState()
+  // 重开在途路线时在线核验一次接续证明（断网则沿用手头证明）
+  if (routeSession.value && onlineStatus.value) {
+    void refreshRouteSession().then((session) => {
+      routeSession.value = session
+    })
+  }
   // 定期检查在线状态和队列
   checkInterval = setInterval(() => {
     onlineStatus.value = isOnline()
-    offlineQueueCount.value = getOfflineQueue().length
+    refreshOfflineState()
   }, 3000)
 })
 

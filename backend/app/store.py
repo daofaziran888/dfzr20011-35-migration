@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,14 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS cross_refs (source_module TEXT, source_id INTEGER, "
                 "target_module TEXT, target_id INTEGER, ref_type TEXT, PRIMARY KEY (source_module, source_id, target_module, target_id, ref_type))"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS sync_receipts (client_id TEXT PRIMARY KEY, module TEXT NOT NULL, "
+                "entry_id INTEGER NOT NULL, receipt_no TEXT NOT NULL, proof_id TEXT, created_at TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS route_proofs (proof_id TEXT PRIMARY KEY, route_id INTEGER NOT NULL, "
+                "issued_at TEXT NOT NULL, status TEXT NOT NULL)"
             )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
@@ -338,6 +347,131 @@ class Store:
         """Get photos linked to a water sample."""
         refs = self.get_refs_to("water_sample", sample_id, "photo_of_sample")
         return [self.find(r["source_module"], r["source_id"]) for r in refs if self.find(r["source_module"], r["source_id"])]
+
+    # ── 离线签收回执与路线接续证明 ──
+
+    @staticmethod
+    def _receipt_from_row(row):
+        return {
+            "client_id": row[0], "module": row[1], "entry_id": row[2],
+            "receipt_no": row[3], "proof_id": row[4], "created_at": row[5],
+        }
+
+    @staticmethod
+    def _proof_from_row(row):
+        return {"proof_id": row[0], "route_id": row[1], "issued_at": row[2], "status": row[3]}
+
+    def get_receipt(self, client_id):
+        """按客户端条目 id 查签收回执；在模块事务内复用当前连接，保证读写同一快照。"""
+        if not client_id:
+            return None
+        sql = ("SELECT client_id, module, entry_id, receipt_no, proof_id, created_at "
+               "FROM sync_receipts WHERE client_id=?")
+        db = self._active_db()
+        if db:
+            row = db.execute(sql, (client_id,)).fetchone()
+            return self._receipt_from_row(row) if row else None
+        with closing(self.connect()) as conn:
+            row = conn.execute(sql, (client_id,)).fetchone()
+        return self._receipt_from_row(row) if row else None
+
+    def save_receipt(self, client_id, module, entry_id, proof_id=None):
+        """为离线条目登记签收回执；同一 client_id 永远只出一份（幂等）。"""
+        existing = self.get_receipt(client_id)
+        if existing:
+            return existing
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        db = self._active_db()
+        if db:
+            seq = db.execute("SELECT COUNT(*) FROM sync_receipts").fetchone()[0] + 1
+            receipt_no = f"RCPT-{seq:04d}"
+            db.execute(
+                "INSERT INTO sync_receipts VALUES (?,?,?,?,?,?)",
+                (client_id, module, entry_id, receipt_no, proof_id, now),
+            )
+            return {"client_id": client_id, "module": module, "entry_id": entry_id,
+                    "receipt_no": receipt_no, "proof_id": proof_id, "created_at": now}
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT client_id, module, entry_id, receipt_no, proof_id, created_at "
+                "FROM sync_receipts WHERE client_id=?", (client_id,),
+            ).fetchone()
+            if row:
+                return self._receipt_from_row(row)
+            seq = conn.execute("SELECT COUNT(*) FROM sync_receipts").fetchone()[0] + 1
+            receipt_no = f"RCPT-{seq:04d}"
+            conn.execute(
+                "INSERT INTO sync_receipts VALUES (?,?,?,?,?,?)",
+                (client_id, module, entry_id, receipt_no, proof_id, now),
+            )
+            return {"client_id": client_id, "module": module, "entry_id": entry_id,
+                    "receipt_no": receipt_no, "proof_id": proof_id, "created_at": now}
+
+    def list_receipts(self, client_ids=None):
+        """列出签收回执；可按客户端条目 id 过滤，供复网后核对已办数据。"""
+        sql = ("SELECT client_id, module, entry_id, receipt_no, proof_id, created_at "
+               "FROM sync_receipts")
+        with closing(self.connect()) as conn:
+            if client_ids:
+                marks = ",".join("?" for _ in client_ids)
+                rows = conn.execute(
+                    f"{sql} WHERE client_id IN ({marks}) ORDER BY receipt_no",
+                    tuple(client_ids),
+                ).fetchall()
+            else:
+                rows = conn.execute(f"{sql} ORDER BY receipt_no").fetchall()
+        return [self._receipt_from_row(r) for r in rows]
+
+    def find_proof(self, proof_id):
+        """按证明编号查路线接续证明。"""
+        if not proof_id:
+            return None
+        sql = "SELECT proof_id, route_id, issued_at, status FROM route_proofs WHERE proof_id=?"
+        db = self._active_db()
+        if db:
+            row = db.execute(sql, (proof_id,)).fetchone()
+            return self._proof_from_row(row) if row else None
+        with closing(self.connect()) as conn:
+            row = conn.execute(sql, (proof_id,)).fetchone()
+        return self._proof_from_row(row) if row else None
+
+    def get_active_proof(self, route_id):
+        """取路线当前有效的接续证明；在途路线重开时返回同一份。"""
+        sql = ("SELECT proof_id, route_id, issued_at, status FROM route_proofs "
+               "WHERE route_id=? AND status='active' ORDER BY issued_at DESC, proof_id DESC LIMIT 1")
+        db = self._active_db()
+        if db:
+            row = db.execute(sql, (route_id,)).fetchone()
+            return self._proof_from_row(row) if row else None
+        with closing(self.connect()) as conn:
+            row = conn.execute(sql, (route_id,)).fetchone()
+        return self._proof_from_row(row) if row else None
+
+    def issue_proof(self, route_id):
+        """为在途路线签发接续证明；已有有效证明时直接复用，不产生第二份。"""
+        existing = self.get_active_proof(route_id)
+        if existing:
+            return existing
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT proof_id, route_id, issued_at, status FROM route_proofs "
+                "WHERE route_id=? AND status='active' ORDER BY issued_at DESC, proof_id DESC LIMIT 1",
+                (route_id,),
+            ).fetchone()
+            if row:
+                return self._proof_from_row(row)
+            seq = conn.execute(
+                "SELECT COUNT(*) FROM route_proofs WHERE route_id=?", (route_id,),
+            ).fetchone()[0] + 1
+            proof_id = f"PROOF-{route_id:04d}-{seq:03d}"
+            conn.execute(
+                "INSERT INTO route_proofs VALUES (?,?,?,?)",
+                (proof_id, route_id, now, "active"),
+            )
+            return {"proof_id": proof_id, "route_id": route_id, "issued_at": now, "status": "active"}
 
     def overview(self):
         with closing(self.connect()) as db:

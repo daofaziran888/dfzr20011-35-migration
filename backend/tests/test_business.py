@@ -316,5 +316,132 @@ class TestOfflineSync(unittest.TestCase):
         self.assertGreater(len(route_species), 0)
 
 
+class TestOfflineCacheMigration(unittest.TestCase):
+    """测试：旧版离线缓存向新版迁移——18 桩离线登记、接续证明、幂等回执。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._db_path = tempfile.mktemp(suffix="_migration.sqlite3")
+        Path(cls._db_path).unlink(missing_ok=True)
+        os.environ["WORKBENCH_DB"] = cls._db_path
+        import app.store as sm
+        sm.store.path = Path(cls._db_path)
+        sm.store.__init__()
+        cls.sync = OfflineSyncService()
+        cls.patrol = PatrolRouteService()
+        cls.marker = MarkerService()
+
+    @classmethod
+    def tearDownClass(cls):
+        Path(cls._db_path).unlink(missing_ok=True)
+
+    @staticmethod
+    def _marker_batch(route_id, proof_id, count=18):
+        """构造旧版离线缓存的 18 桩登记：每条带稳定 client_id 与路线接续证明。"""
+        return [
+            {
+                "_module": "marker", "_route_id": route_id, "_proof": proof_id,
+                "_client_id": f"old-cache-entry-{i:02d}",
+                "界桩编号": f"MARK-NEW-{i:03d}", "经纬度": f"N32°38'{i:02d}\" E117°15'{i:02d}\"",
+                "设置日期": "2026-11-28", "维护状态": "新设",
+                "登记编号": f"MARK-NEW-{i:03d}", "负责人": "张巡护",
+                "生效版本": "v1.0", "备注说明": "旧版离线登记，迁移后回传",
+            }
+            for i in range(1, count + 1)
+        ]
+
+    def test_17_proof_issue_and_reuse_same_copy(self):
+        """路线接续证明重复签发复用同一份，不产生第二份"""
+        proof1 = self.patrol.get_or_create_continuation_proof(1)
+        self.assertIsNotNone(proof1)
+        self.assertEqual(proof1["route_id"], 1)
+        self.assertEqual(proof1["status"], "active")
+        proof2 = self.patrol.get_or_create_continuation_proof(1)
+        self.assertEqual(proof1["proof_id"], proof2["proof_id"])
+        again = self.patrol.get_continuation_proof(1)
+        self.assertEqual(again["proof_id"], proof1["proof_id"])
+
+    def test_18_offline_marker_batch_syncs_with_receipts(self):
+        """旧缓存的 18 桩离线登记全部回传成功，每桩一份回执并挂为路线途经点"""
+        proof = self.patrol.get_or_create_continuation_proof(1)
+        batch = self._marker_batch(1, proof["proof_id"])
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 18)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(len(result["receipts"]), 18)
+        self.assertTrue(all(not r["deduped"] for r in result["receipts"]))
+        receipt_nos = [r["receipt_no"] for r in result["receipts"]]
+        self.assertEqual(len(set(receipt_nos)), 18)
+        waypoints = store.get_route_waypoints(1)
+        synced_ids = {r["entry_id"] for r in result["receipts"]}
+        self.assertTrue(synced_ids.issubset({w["id"] for w in waypoints}))
+
+    def test_19_resync_after_interrupted_switch_no_duplicate(self):
+        """切换中断后重开再同步：18 的签收只有一份，记录不重复"""
+        proof = self.patrol.get_or_create_continuation_proof(1)
+        batch = self._marker_batch(1, proof["proof_id"])
+        before = len(store.rows("marker"))
+        first_receipts = {r["client_id"]: r for r in self.sync.receive_offline_batch(batch)["receipts"]}
+        # 模拟切换请求未完成就断网，复网后整批重传
+        second = self.sync.receive_offline_batch(batch)
+        self.assertEqual(second["synced"], 18)
+        self.assertEqual(second["failed"], 0)
+        self.assertTrue(all(r["deduped"] for r in second["receipts"]))
+        self.assertEqual(len(store.rows("marker")), before)
+        second_receipts = {r["client_id"]: r for r in second["receipts"]}
+        # 第 18 桩两次回传拿到同一份回执
+        self.assertEqual(
+            first_receipts["old-cache-entry-18"]["receipt_no"],
+            second_receipts["old-cache-entry-18"]["receipt_no"],
+        )
+        self.assertEqual(
+            first_receipts["old-cache-entry-18"]["entry_id"],
+            second_receipts["old-cache-entry-18"]["entry_id"],
+        )
+        # 服务端按 client_id 核对也只有一份
+        receipts = self.sync.get_receipts(["old-cache-entry-18"])
+        self.assertEqual(len(receipts), 1)
+
+    def test_20_marker_17_original_record_still_opens(self):
+        """复网同步后 17 的原签到仍能打开，字段与离线登记一致"""
+        receipts = self.sync.get_receipts(["old-cache-entry-17"])
+        self.assertEqual(len(receipts), 1)
+        entry = self.marker.get_entry(receipts[0]["entry_id"])
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["界桩编号"], "MARK-NEW-017")
+        self.assertEqual(entry["负责人"], "张巡护")
+
+    def test_21_invalid_proof_rejected(self):
+        """携带无效接续证明的界桩登记不予核认"""
+        batch = [{
+            "_module": "marker", "_route_id": 1, "_proof": "PROOF-9999-001",
+            "_client_id": "bad-proof-entry",
+            "界桩编号": "MARK-BAD-001", "经纬度": "N32°00'00\" E117°00'00\"",
+            "设置日期": "2026-11-28", "维护状态": "新设",
+        }]
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 0)
+        self.assertEqual(result["failed"], 1)
+        self.assertIsNone(next(
+            (r for r in store.rows("marker") if r.get("界桩编号") == "MARK-BAD-001"), None))
+
+    def test_22_natural_key_dedupe_without_client_id(self):
+        """无 client_id 的旧客户端重传，按界桩编号去重，不产生多余现场回执"""
+        batch = [{
+            "_module": "marker", "_route_id": 1,
+            "界桩编号": "MARK-NEW-001", "经纬度": "N32°38'01\" E117°15'01\"",
+            "设置日期": "2026-11-28", "维护状态": "新设",
+            "登记编号": "MARK-NEW-001", "负责人": "张巡护",
+        }]
+        before = len(store.rows("marker"))
+        receipts_before = len(self.sync.get_receipts())
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 1)
+        self.assertTrue(result["receipts"][0]["deduped"])
+        self.assertEqual(len(store.rows("marker")), before)
+        # 只补齐这一条目的回执，界桩记录本身不重复
+        self.assertEqual(len(self.sync.get_receipts()), receipts_before + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

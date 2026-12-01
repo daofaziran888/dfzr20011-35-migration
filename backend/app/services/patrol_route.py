@@ -38,3 +38,15 @@ class PatrolRouteService(BaseModuleService):
             "species": store.get_route_species(route_id),
             "waypoints": store.get_route_waypoints(route_id),
         }
+
+    def get_or_create_continuation_proof(self, route_id: int) -> dict[str, Any] | None:
+        """签发路线接续证明：在途路线断网续办界桩登记的凭据，重复签发复用同一份。"""
+        if store.find(self.MODULE, route_id) is None:
+            return None
+        return store.issue_proof(route_id)
+
+    def get_continuation_proof(self, route_id: int) -> dict[str, Any] | None:
+        """读取路线当前有效的接续证明。"""
+        if store.find(self.MODULE, route_id) is None:
+            return None
+        return store.get_active_proof(route_id)

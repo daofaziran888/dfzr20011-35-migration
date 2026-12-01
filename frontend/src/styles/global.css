@@ -265,3 +265,82 @@ h2 {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.6; }
 }
+/* 版本切换与在途路线提示 */
+.sw-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+  padding: 10px 14px;
+  border: 1px solid #b8c9e8;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #1f3b6e;
+  font-size: 13px;
+}
+.sw-banner[data-phase="blocked"] {
+  border-color: #e8c98a;
+  background: #fdf6e7;
+  color: #6e4f12;
+}
+.sw-banner-actions {
+  display: flex;
+  gap: 8px;
+}
+.cache-note {
+  margin: 6px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.route-session-banner {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border: 1px dashed #7fa88f;
+  border-radius: 8px;
+  background: #f0f7f1;
+  color: #24513a;
+  font-size: 13px;
+}
+.route-session-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid #7fa88f;
+  border-radius: 8px;
+  background: #e9f4ec;
+  color: #24513a;
+  font-size: 13px;
+}
+.offline-panel {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  padding: 12px 14px;
+}
+.offline-panel h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+.receipt-done {
+  color: #177245;
+  font-weight: 600;
+}
+.receipt-pending {
+  color: #b45309;
+  font-weight: 600;
+}
+.proof-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #eef4ff;
+  color: #1f3b6e;
+  font-size: 12px;
+}

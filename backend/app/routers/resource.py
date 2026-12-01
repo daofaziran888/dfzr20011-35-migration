@@ -83,6 +83,41 @@ def export_entries(
     )
 
 
+# ═══════════════════════════════════════════════════════
+# 离线同步 API（固定路径，必须先于 /{module}/{entry_id} 注册，否则会被动态路由抢占）
+# ═══════════════════════════════════════════════════════
+
+@router.post("/offline/sync")
+def offline_sync_batch(payload: dict[str, Any]) -> dict[str, Any]:
+    """接收离线批量数据：客户端断网时暂存的数据通过此接口回传。"""
+    batch = payload.get("batch", payload.get("data", []))
+    if not isinstance(batch, list):
+        return {"received": 0, "synced": 0, "failed": 0, "errors": ["数据格式错误：batch 应为数组"]}
+    svc = OfflineSyncService()
+    return svc.receive_offline_batch(batch)
+
+
+@router.get("/offline/status")
+def offline_sync_status() -> dict[str, Any]:
+    """获取离线同步状态：待同步队列和最近同步记录。"""
+    svc = OfflineSyncService()
+    return {
+        "pending": svc.get_pending_syncs(),
+        "latest": svc.get_latest_syncs(limit=10),
+    }
+
+
+@router.get("/offline/receipts")
+def offline_receipts(client_ids: str | None = Query(default=None)) -> dict[str, Any]:
+    """查询离线条目的签收回执：客户端复网同步后据此核对既有数据。
+
+    每条离线条目只有一份回执；版本切换后新旧页面都能凭 client_id 查到同一份。
+    """
+    svc = OfflineSyncService()
+    ids = [c.strip() for c in client_ids.split(",") if c.strip()] if client_ids else None
+    return {"receipts": svc.get_receipts(ids)}
+
+
 @router.get("/{module}/{entry_id}", response_model=dict)
 def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     service = require_service(module)
@@ -111,7 +146,6 @@ def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResu
 # ═══════════════════════════════════════════════════════
 # 跨模块关联查询 API
 # ═══════════════════════════════════════════════════════
-
 @router.get("/cross/route/{route_id}/detail")
 def route_detail(route_id: int) -> dict[str, Any]:
     """获取巡护路线详情，含关联的水样、物种、界桩途经点。"""
@@ -166,6 +200,29 @@ def add_marker_to_route(marker_id: int, route_id: int = Query(...)) -> ActionRes
     return ActionResult(ok=True, message="界桩已添加为途经点")
 
 
+@router.post("/cross/route/{route_id}/continuation-proof")
+def issue_continuation_proof(route_id: int) -> dict[str, Any]:
+    """签发路线接续证明：在途路线断网续办界桩登记的凭据。
+
+    同一路线已有有效证明时复用同一份，版本切换、断网重开都不会产生第二份。
+    """
+    patrol = PatrolRouteService()
+    proof = patrol.get_or_create_continuation_proof(route_id)
+    if proof is None:
+        raise HTTPException(status_code=404, detail=f"路线 {route_id} 不存在")
+    return {"ok": True, "proof": proof}
+
+
+@router.get("/cross/route/{route_id}/continuation-proof")
+def get_continuation_proof(route_id: int) -> dict[str, Any]:
+    """读取路线当前有效的接续证明，供重新打开在途路线时核对。"""
+    patrol = PatrolRouteService()
+    proof = patrol.get_continuation_proof(route_id)
+    if proof is None:
+        raise HTTPException(status_code=404, detail="路线不存在或尚无有效接续证明")
+    return {"ok": True, "proof": proof}
+
+
 @router.post("/cross/sample/{sample_id}/link-route")
 def link_sample_to_route(sample_id: int, route_id: int = Query(...)) -> ActionResult:
     """将水质采样关联到巡护路线。"""
@@ -186,30 +243,6 @@ def link_species_to_route(species_id: int, route_id: int = Query(...)) -> Action
         return ActionResult(ok=False, message="物种记录或路线不存在")
     store.link_species_to_route(species_id, route_id)
     return ActionResult(ok=True, message="物种记录已关联到巡护路线")
-
-
-# ═══════════════════════════════════════════════════════
-# 离线同步 API
-# ═══════════════════════════════════════════════════════
-
-@router.post("/offline/sync")
-def offline_sync_batch(payload: dict[str, Any]) -> dict[str, Any]:
-    """接收离线批量数据：客户端断网时暂存的数据通过此接口回传。"""
-    batch = payload.get("batch", payload.get("data", []))
-    if not isinstance(batch, list):
-        return {"received": 0, "synced": 0, "failed": 0, "errors": ["数据格式错误：batch 应为数组"]}
-    svc = OfflineSyncService()
-    return svc.receive_offline_batch(batch)
-
-
-@router.get("/offline/status")
-def offline_sync_status() -> dict[str, Any]:
-    """获取离线同步状态：待同步队列和最近同步记录。"""
-    svc = OfflineSyncService()
-    return {
-        "pending": svc.get_pending_syncs(),
-        "latest": svc.get_latest_syncs(limit=10),
-    }
 
 
 @router.post("/report/generate")
